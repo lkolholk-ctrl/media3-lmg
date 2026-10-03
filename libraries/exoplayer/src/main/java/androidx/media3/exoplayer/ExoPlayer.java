@@ -1757,6 +1757,10 @@ public interface ExoPlayer extends Player {
   @UnstableApi
   CrossfadeConfiguration getCrossfadeConfiguration();
 
+  /** Enables a native two-second overlap for user seeks to another music item. */
+  @UnstableApi
+  void setSmoothSkipEnabled(boolean enabled);
+
   /**
    * {@inheritDoc}
    *

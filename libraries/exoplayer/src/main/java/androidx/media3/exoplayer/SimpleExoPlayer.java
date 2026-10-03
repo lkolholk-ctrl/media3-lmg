@@ -70,6 +70,12 @@ import java.util.List;
 @SuppressWarnings("deprecation") // The whole class is deprecated so using deprecated things is OK.
 public class SimpleExoPlayer extends BasePlayer implements ExoPlayer {
 
+  @Override
+  public void setSmoothSkipEnabled(boolean enabled) {
+    blockUntilConstructorFinished();
+    player.setSmoothSkipEnabled(enabled);
+  }
+
   /**
    * @deprecated Use {@link ExoPlayer.Builder} instead.
    */

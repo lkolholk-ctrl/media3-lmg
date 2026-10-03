@@ -192,6 +192,7 @@ import java.util.Objects;
   private static final int MSG_SET_IMAGE_METADATA_LISTENER = 39;
   private static final int MSG_SET_AUDIO_SESSION_ID = 40;
   private static final int MSG_SET_CROSSFADE_CONFIGURATION = 41;
+  private static final int MSG_SET_SMOOTH_SKIP_ENABLED = 42;
 
   private static final long BUFFERING_MAXIMUM_INTERVAL_MS =
       Util.usToMs(Renderer.DEFAULT_DURATION_TO_PROGRESS_US);
@@ -800,6 +801,10 @@ import java.util.Objects;
     handler.obtainMessage(MSG_SET_CROSSFADE_CONFIGURATION, crossfadeConfiguration).sendToTarget();
   }
 
+  public void setSmoothSkipEnabled(boolean enabled) {
+    handler.obtainMessage(MSG_SET_SMOOTH_SKIP_ENABLED, enabled ? 1 : 0, 0).sendToTarget();
+  }
+
   public void seekTo(Timeline timeline, int windowIndex, long positionUs) {
     handler
         .obtainMessage(MSG_SEEK_TO, new SeekPosition(timeline, windowIndex, positionUs))
@@ -1099,6 +1104,10 @@ import java.util.Objects;
           break;
         case MSG_SET_CROSSFADE_CONFIGURATION:
           setCrossfadeConfigurationInternal((ExoPlayer.CrossfadeConfiguration) msg.obj);
+          break;
+        case MSG_SET_SMOOTH_SKIP_ENABLED:
+          smoothSkipEnabled = msg.arg1 != 0;
+          if (!smoothSkipEnabled) finishSmoothSkipLoading();
           break;
         case MSG_DO_SOME_WORK:
           doSomeWork();
@@ -1568,6 +1577,7 @@ import java.util.Objects;
     if (!shouldPlayWhenReady()) {
       stopRenderers();
       updatePlaybackPositions();
+      finishSmoothSkipLoading();
       if (playbackInfo.sleepingForOffload) {
         playbackInfo = playbackInfo.copyWithSleepingForOffload(false);
       }
@@ -2075,10 +2085,11 @@ import java.util.Objects;
       queuedSeekWhileScrubbing = seekPosition;
       return;
     }
-    playbackInfoUpdate.incrementPendingOperationAcks(/* operationAcks= */ 1);
-
     // LMG-fork (crossfade), §8а: сброс фейда в начале seek (порт Apple seekToInternal —
     // maybeReleaseFadeOutPeriod(true) + reset + флаги на всех exit-путях; семантически один раз здесь).
+    Object fadingIncomingUid = smoothSkipActive && smoothSkipIncoming != null
+        ? smoothSkipIncoming.uid : null;
+    acknowledgeSmoothSkip();
     cancelLegacyCrossfade("SEEK");
     audioFadeControl.reset();
     audioFadeControl.restoreFullGain("SEEK"); // §6: seek/skip посреди свода не оставляет немую деку
@@ -2138,6 +2149,10 @@ import java.util.Objects;
       }
     }
 
+    if (resolvedSeekPosition != null
+        && !periodId.periodUid.equals(fadingIncomingUid)
+        && prepareSmoothSkip(seekPosition, periodId, periodPositionUs)) return;
+    playbackInfoUpdate.incrementPendingOperationAcks(/* operationAcks= */ 1);
     try {
       if (playbackInfo.timeline.isEmpty()) {
         // Save seek position for later, as we are still waiting for a prepared source.
@@ -2477,6 +2492,8 @@ import java.util.Objects;
     try { lmgCancelLive(); } catch (RuntimeException e) { Log.e(TAG, "Live owner cleanup failed", e); }
     handler.removeMessages(MSG_DO_SOME_WORK);
     seekIsPendingWhileScrubbing = false;
+    acknowledgeSmoothSkip();
+    smoothSkipActive = false;
     if (queuedSeekWhileScrubbing != null) {
       playbackInfoUpdate.incrementPendingOperationAcks(/* operationAcks= */ 1);
       queuedSeekWhileScrubbing = null;
@@ -3045,8 +3062,15 @@ import java.util.Objects;
           rendererPrewarmingPositionsUs[i] =
               getRendererReadingPositionUs(queue.getPrewarmingPeriod(i), /* rendererIndex= */ i);
         }
+        boolean keepManualTarget = pendingSmoothSkip != null && smoothSkipIncoming != null
+            && timeline.getIndexOfPeriod(smoothSkipIncoming.uid) != C.INDEX_UNSET;
+        if (keepManualTarget) {
+          for (MediaPeriodHolder holder = queue.getPlayingPeriod(); holder != null; holder = holder.getNext()) {
+            holder.info = queue.getUpdatedMediaPeriodInfo(timeline, holder.info);
+          }
+        }
         @MediaPeriodQueue.UpdatePeriodQueueResult
-        int updateQueuedPeriodsResult =
+        int updateQueuedPeriodsResult = keepManualTarget ? 0 :
             queue.updateQueuedPeriods(
                 timeline,
                 rendererPositionUs,
@@ -3168,6 +3192,10 @@ import java.util.Objects;
       return;
     }
     boolean loadingPeriodChanged = maybeUpdateLoadingPeriod();
+    if (pendingSmoothSkip != null && !smoothSkipActive) {
+      maybeStartSmoothSkip();
+      if (pendingSmoothSkip != null && !smoothSkipActive) return;
+    }
     if (lmgLiveLease == null && !audioFadeControl.isCrossFadeInProgress()) {
       if (!perStreamMediaProgressionEnabled) {
         maybeUpdatePrewarmingPeriod();
@@ -3192,7 +3220,8 @@ import java.util.Objects;
     boolean loadingPeriodChanged = false;
     queue.reevaluateBuffer(rendererPositionUs);
     // LMG-fork (crossfade): не грузить новый период во время фейда; до старта — только если в очереди < 2.
-    if (queue.shouldLoadNextMediaPeriod() && shouldLoadNextMediaPeriodWithCrossFade()) {
+    if (pendingSmoothSkip == null && queue.shouldLoadNextMediaPeriod()
+        && shouldLoadNextMediaPeriodWithCrossFade()) {
       @Nullable
       MediaPeriodInfo info = queue.getNextMediaPeriodInfo(rendererPositionUs, playbackInfo);
       if (info != null) {
@@ -3244,12 +3273,135 @@ import java.util.Objects;
   @Nullable private LmgAutoMixPlan rejectedAutoMixPlan;
   private long autoMixOriginalEntryUs;
   private long autoMixOriginalOffsetUs;
+  private boolean smoothSkipEnabled;
+  private boolean smoothSkipActive;
+  @Nullable private SeekPosition pendingSmoothSkip;
+  @Nullable private MediaPeriodHolder smoothSkipIncoming;
+  private long smoothSkipDeadlineMs;
+
+  private void acknowledgeSmoothSkip() {
+    if (pendingSmoothSkip != null) {
+      playbackInfoUpdate.incrementPendingOperationAcks(/* operationAcks= */ 1);
+      pendingSmoothSkip = null;
+    }
+    smoothSkipIncoming = null;
+  }
+
+  private boolean prepareSmoothSkip(SeekPosition seek, MediaPeriodId id, long positionUs)
+      throws ExoPlaybackException {
+    MediaPeriodHolder playing = queue.getPlayingPeriod();
+    if (!smoothSkipEnabled || scrubbingModeEnabled || playing == null || !playing.prepared
+        || !shouldPlayWhenReady() || playbackInfo.playbackState != Player.STATE_READY
+        || id.isAd() || playing.info.id.isAd() || id.periodUid.equals(playing.uid)
+        || playbackInfo.playbackParameters.speed != 1f
+        || playbackInfo.playbackParameters.pitch != 1f
+        || queue.getLatestReadingPeriod() != playing || !autoMixPcmSupported(playing)
+        || !isFadeableMediaType(playing)
+        || playing.info.durationUs - playbackInfo.positionUs < 2_000_000L) return false;
+    for (int index : new int[] {primaryAudioRendererIndex, secondaryAudioRendererIndex}) {
+      if (index < 0 || !(crossfadeRenderers[index] instanceof androidx.media3.exoplayer.audio.LmgAutoMixSink)
+          || !((androidx.media3.exoplayer.audio.LmgAutoMixSink) crossfadeRenderers[index]).supportsLmgAutoMix()) return false;
+    }
+    Timeline timeline = playbackInfo.timeline;
+    timeline.getPeriodByUid(playing.uid, period);
+    Object outUid = timeline.getWindow(period.windowIndex, window).uid;
+    if (window.isLive() || window.isDynamic || window.firstPeriodIndex != window.lastPeriodIndex
+        || period.positionInWindowUs != 0) return false;
+    timeline.getPeriodByUid(id.periodUid, period);
+    Object inUid = timeline.getWindow(period.windowIndex, window).uid;
+    LmgAutoMixPlan geometry = new LmgAutoMixPlan(outUid, inUid,
+        new double[] {7, 1, positionUs / 1000d, playbackInfo.positionUs / 1000d, 2000, 1,
+            playbackInfo.positionUs / 1000d, 0, 0, 0});
+    if (!window.isPlaceholder && !geometry.matches(timeline, playing.uid, id.periodUid)) return false;
+    pendingSmoothSkip = seek;
+    smoothSkipDeadlineMs = clock.elapsedRealtime() + 5000;
+    MediaPeriodHolder incoming = playing.getNext();
+    if (incoming == null || !incoming.uid.equals(id.periodUid)
+        || incoming.info.startPositionUs != positionUs) {
+      disableAndResetPrewarmingRenderers();
+      queue.removeAfter(playing);
+      incoming = queue.enqueueNextMediaPeriodHolder(queue.getMediaPeriodInfo(
+          timeline, id, positionUs, positionUs, C.TIME_UNSET));
+    } else {
+      queue.removeAfter(incoming);
+    }
+    smoothSkipIncoming = incoming;
+    incoming.setRendererOffset(rendererPositionUs - incoming.info.startPositionUs);
+    if (!incoming.prepareCalled) incoming.prepare(this, positionUs);
+    else if (incoming.prepared) handleLoadingPeriodPrepared(incoming);
+    handleLoadingMediaPeriodChanged(/* loadingTrackSelectionChanged= */ false);
+    maybeContinueLoading();
+    handler.sendEmptyMessage(MSG_DO_SOME_WORK);
+    return true;
+  }
+
+  /** Settle the latest request normally if overlap is unavailable; never retry an older seek. */
+  private void finishSmoothSkipLoading() throws ExoPlaybackException {
+    SeekPosition seek = pendingSmoothSkip;
+    if (seek == null) return;
+    pendingSmoothSkip = null;
+    smoothSkipIncoming = null;
+    boolean enabled = smoothSkipEnabled;
+    smoothSkipEnabled = false;
+    try { seekToInternal(seek); }
+    finally { smoothSkipEnabled = enabled; }
+  }
+
+  private void maybeStartSmoothSkip() throws ExoPlaybackException {
+    MediaPeriodHolder playing = queue.getPlayingPeriod();
+    MediaPeriodHolder incoming = smoothSkipIncoming;
+    if (playing == null || incoming == null || playing.getNext() != incoming
+        || !shouldPlayWhenReady() || playbackInfo.playbackState != Player.STATE_READY
+        || clock.elapsedRealtime() >= smoothSkipDeadlineMs
+        || playing.info.durationUs - playbackInfo.positionUs < 2_000_000L) {
+      finishSmoothSkipLoading();
+      return;
+    }
+    if (!incoming.prepared) return;
+    if (!autoMixPcmSupported(incoming) || !isFadeableMediaType(incoming)
+        || incoming.info.durationUs - incoming.info.startPositionUs < 2_000_000L) {
+      finishSmoothSkipLoading();
+      return;
+    }
+    long bufferedUs = incoming.getBufferedPositionUs();
+    if (bufferedUs != C.TIME_END_OF_SOURCE && bufferedUs - incoming.info.startPositionUs < 1_000_000L) return;
+    long processedUs = ((androidx.media3.exoplayer.audio.LmgAutoMixSink)
+        crossfadeRenderers[playing.getRendererIdx()]).getLmgProcessedPositionUs();
+    long leadUs = processedUs == C.TIME_UNSET ? 0 : max(0, processedUs - playbackInfo.positionUs);
+    if (playing.info.durationUs - playbackInfo.positionUs < 2_000_000L + leadUs) {
+      finishSmoothSkipLoading();
+      return;
+    }
+    playbackInfo.timeline.getPeriodByUid(playing.uid, period);
+    Object outUid = playbackInfo.timeline.getWindow(period.windowIndex, window).uid;
+    playbackInfo.timeline.getPeriodByUid(incoming.uid, period);
+    Object inUid = playbackInfo.timeline.getWindow(period.windowIndex, window).uid;
+    LmgAutoMixPlan plan = new LmgAutoMixPlan(outUid, inUid,
+        new double[] {7, 1, incoming.info.startPositionUs / 1000d, playbackInfo.positionUs / 1000d,
+            2000, 1, (playbackInfo.positionUs + leadUs + 1_000_000L) / 1000d, leadUs / 1000d, 0, 0});
+    if (!plan.matches(playbackInfo.timeline, playing.uid, incoming.uid)) {
+      finishSmoothSkipLoading();
+      return;
+    }
+    incoming.setRendererOffset(rendererPositionUs + leadUs - incoming.info.startPositionUs);
+    audioFadeControl.setAutoMixPlan(plan);
+    audioFadeControl.setCrossFadeDurationUs(plan.durationUs);
+    if (!audioFadeControl.maybeStartCrossFading(playing, incoming, rendererPositionUs)
+        || !updateFadeInPeriodRenderers(incoming)) {
+      finishSmoothSkipLoading();
+      return;
+    }
+    audioFadeControl.prepareForCrossFade(playing, incoming);
+    smoothSkipActive = true;
+    shouldStartCrossFade = true;
+    fadeStartedAtMs = clock.elapsedRealtime();
+    Log.i(TAG, "SmoothSkip started durationMs=2000 leadUs=" + leadUs);
+  }
 
   @Nullable private LmgAutoMixPlan autoMixFor(MediaPeriodHolder outgoing, @Nullable MediaPeriodHolder incoming) {
     LmgAutoMixPlan plan = crossfadeConfiguration.autoMixPlan;
     if (plan == null || plan.equals(rejectedAutoMixPlan) || incoming == null
         || outgoing.info.id.isAd() || incoming.info.id.isAd()
-        || areSequentialAlbumTracks(outgoing, incoming)
         || !isFadeableMediaType(outgoing) || !isFadeableMediaType(incoming)
         || playbackInfo.playbackParameters.speed != 1f
         || playbackInfo.playbackParameters.pitch != 1f
@@ -3314,6 +3466,10 @@ import java.util.Objects;
 
   private void setCrossfadeConfigurationInternal(
       ExoPlayer.CrossfadeConfiguration crossfadeConfiguration) throws ExoPlaybackException {
+    if (pendingSmoothSkip != null || smoothSkipActive) {
+      this.crossfadeConfiguration = crossfadeConfiguration;
+      return;
+    }
     if (!crossfadeConfiguration.isEnabled()) cancelLegacyCrossfade("CONFIG_DISABLED");
     if (!audioFadeControl.isCrossFadeInProgress()
         && !Objects.equals(preparedAutoMixPlan, crossfadeConfiguration.autoMixPlan)) clearPreparedAutoMix(true);
@@ -3326,6 +3482,7 @@ import java.util.Objects;
   /** Cancels a legacy two-output fade, preserving the actual current playing period. */
   private void cancelLegacyCrossfade(String reason) throws ExoPlaybackException {
     if (lmgLiveLease != null) return;
+    smoothSkipActive = false;
     rejectedAutoMixPlan = crossfadeConfiguration.autoMixPlan;
     if (!audioFadeControl.isCrossFadeInProgress()) {
       clearPreparedAutoMix(true);
@@ -3486,7 +3643,7 @@ import java.util.Objects;
     // обычное переключение). Фиксированного фолбэка на N секунд нет.
     if (playing == null
         || !audioFadeControl.isCrossFadeEnabled()
-        || !crossfadeConfiguration.isEnabled()) {
+        || (!crossfadeConfiguration.isEnabled() && !smoothSkipActive)) {
       return;
     }
     if (rejectedFadeOutPeriod != playing) rejectedFadeOutPeriod = null;
@@ -3548,7 +3705,7 @@ import java.util.Objects;
             && playbackInfo.positionUs - autoMix.startUs <= 100_000L
             && (buffered == C.TIME_END_OF_SOURCE || buffered >= autoMix.entryUs + 1_000_000L);
       }
-      if (nearEnd && next != null && areSequentialAlbumTracks(playing, next)) {
+      if (nearEnd && autoMix == null && next != null && areSequentialAlbumTracks(playing, next)) {
         logXfade("xfade SKIP: соседние треки альбома — переход встык");
       }
       if (nearEnd && next != null && (!isFadeableMediaType(playing) || !isFadeableMediaType(next))) {
@@ -3559,7 +3716,7 @@ import java.util.Objects;
       if (nearEnd
           && playing != rejectedFadeOutPeriod
           && next != null
-          && !areSequentialAlbumTracks(playing, next)
+          && (autoMix != null || !areSequentialAlbumTracks(playing, next))
           && isFadeableMediaType(playing)
           && isFadeableMediaType(next)
           && audioFadeControl.canFadeBetweenPeriods(playing, next)
@@ -3616,6 +3773,7 @@ import java.util.Objects;
     if (!shouldAdvanceFadeInPeriod()) {
       return;
     }
+    if (smoothSkipActive) acknowledgeSmoothSkip();
     MediaPeriodHolder oldPlaying = checkNotNull(queue.getPlayingPeriod()); // A
     MediaPeriodHolder newPlaying =
         checkNotNull(queue.advancePlayingPeriodWithoutReleasing()); // B (A остаётся как B.previous)
@@ -3650,8 +3808,8 @@ import java.util.Objects;
             // ExoPlayerImpl.evaluateMediaItemTransitionReason бросает IllegalStateException
             // («A change in window uid must be justified») — краш на хендоффе фейда.
             // Apple тоже репортит discontinuity всегда (менялся лишь код причины).
-            /* reportDiscontinuity= */ true,
-            Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
+            /* reportDiscontinuity= */ !smoothSkipActive,
+            smoothSkipActive ? Player.DISCONTINUITY_REASON_SEEK : Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
     updatePlaybackPositions();
     maybeNotifyPlaybackInfoChanged(/* messageNumber= */ -1);
   }
@@ -3733,6 +3891,7 @@ import java.util.Objects;
     }
     playing.setPrevious(null);
     previous.release();
+    smoothSkipActive = false;
     clearPreparedAutoMix(false);
     audioFadeControl.reset();
     audioFadeControl.restoreFullGain("DONE"); // §6: выживший рендерер всегда на 1.0

@@ -1,5 +1,5 @@
 [versions]
-releaseVersion = "1.11.1-lmg34"
+releaseVersion = "1.11.1-lmg36"
 releaseVersionCode = "1011001401"
 # SDK
 compileSdkVersion = "36"

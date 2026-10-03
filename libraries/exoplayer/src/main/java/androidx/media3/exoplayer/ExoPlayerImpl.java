@@ -962,6 +962,12 @@ import java.util.function.IntConsumer;
   }
 
   @Override
+  public void setSmoothSkipEnabled(boolean enabled) {
+    verifyApplicationThread();
+    internalPlayer.setSmoothSkipEnabled(enabled);
+  }
+
+  @Override
   public boolean isLoading() {
     verifyApplicationThread();
     return playbackInfo.isLoading;

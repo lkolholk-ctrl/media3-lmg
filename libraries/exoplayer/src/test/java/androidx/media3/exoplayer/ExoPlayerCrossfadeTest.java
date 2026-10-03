@@ -11,6 +11,7 @@ import androidx.media3.common.Timeline;
 import androidx.media3.exoplayer.audio.LmgAutoMixSink;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Clock;
+import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.MediaSource.MediaPeriodId;
 import androidx.media3.test.utils.ExoPlayerTestRunner;
 import androidx.media3.test.utils.FakeClock;
@@ -106,6 +107,37 @@ public final class ExoPlayerCrossfadeTest {
         timeline.getWindow(i+1,new Timeline.Window()).uid,
         new double[] {0,1,2000,12000,4000,2,14000,0,0,1});
     player.setCrossfadeConfiguration(new ExoPlayer.CrossfadeConfiguration(0,-1,0,plan,true));
+  }
+
+  @Test
+  public void nativePlan_sequentialAlbumTracks_respectsExplicitTransition() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+      List<MediaSource> sources = new ArrayList<>();
+      for (int track = 1; track <= 2; track++) {
+        androidx.media3.common.MediaItem item = new androidx.media3.common.MediaItem.Builder()
+            .setMediaId("track-" + track)
+            .setMediaMetadata(new androidx.media3.common.MediaMetadata.Builder()
+                .setAlbumTitle("Album").setDiscNumber(1).setTrackNumber(track).build()).build();
+        sources.add(new FakeMediaSource.Builder()
+            .setTimeline(new FakeTimeline(new TimelineWindowDefinition.Builder()
+                .setMediaItem(item).setWindowPositionInFirstPeriodUs(0).setDurationUs(TRACK_DURATION_US).build()))
+            .setFormats(pcm)
+            .setTrackDataFactory(TrackDataFactory.samplesWithRateDurationAndKeyframeInterval(
+                0, 20, TRACK_DURATION_US, 1)).build());
+      }
+      player.setMediaSources(sources);
+      player.prepare();
+      advance(player).untilState(Player.STATE_READY);
+      publishNativePair(player);
+      player.play();
+      advance(player).withTimeoutMs(60_000).untilState(Player.STATE_ENDED);
+      assertThat(player.getPlayerError()).isNull();
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(2);
+    } finally { player.release(); }
   }
 
   @Test
@@ -291,8 +323,116 @@ public final class ExoPlayerCrossfadeTest {
     return player;
   }
 
+  @Test
+  public void smoothSkip_arbitraryItem_nativeOverlapWithoutAutomaticCrossfade() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+      player.setCrossfadeConfiguration(ExoPlayer.CrossfadeConfiguration.DEFAULT);
+      player.setSmoothSkipEnabled(true);
+      player.setMediaSources(ImmutableList.of(source(TRACK_DURATION_US,pcm),
+          source(TRACK_DURATION_US,pcm), source(TRACK_DURATION_US,pcm)));
+      player.prepare();
+      advance(player).untilPosition(0,5000);
+      player.seekTo(2,0);
+      assertThat(player.getCurrentMediaItemIndex()).isEqualTo(2);
+      advance(player).untilPosition(2,500);
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(second.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(2);
+      advance(player).untilPosition(2,3000);
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_DISABLED);
+      assertThat(second.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(first.sawPartialGain || second.sawPartialGain).isFalse();
+      advance(player).untilState(Player.STATE_ENDED);
+      assertThat(player.getPlayerError()).isNull();
+    } finally { player.release(); }
+  }
+
+  @Test
+  public void smoothSkip_rapidRequestsAndSeekDuringOverlap_latestCommandWins() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(48000).setChannelCount(2).build();
+      player.setSmoothSkipEnabled(true);
+      player.setMediaSources(ImmutableList.of(source(TRACK_DURATION_US,pcm),
+          source(TRACK_DURATION_US,pcm), source(TRACK_DURATION_US,pcm), source(TRACK_DURATION_US,pcm)));
+      player.prepare();
+      advance(player).untilPosition(0,5000);
+      player.seekTo(1,0);
+      player.seekTo(3,0);
+      player.seekTo(2,0);
+      advance(player).untilPosition(2,500);
+      player.seekTo(0,0);
+      advance(player).untilPosition(0,500);
+      player.seekTo(0,8000);
+      advance(player).untilPosition(0,11000);
+      assertThat(player.getCurrentMediaItemIndex()).isEqualTo(0);
+      assertThat(first.nativeStarts + second.nativeStarts).isAtLeast(4);
+      assertThat(first.volume).isEqualTo(1f);
+      assertThat(second.volume).isEqualTo(1f);
+      assertThat(player.getPlayerError()).isNull();
+    } finally { player.release(); }
+  }
+
+  @Test
+  public void smoothSkip_pauseWhileLoading_settlesSeekWithoutRestartingPlayback() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+      player.setSmoothSkipEnabled(true);
+      player.setMediaSources(ImmutableList.of(source(TRACK_DURATION_US,pcm), source(TRACK_DURATION_US,pcm)));
+      player.prepare();
+      advance(player).untilPosition(0,5000);
+      player.seekTo(1,0);
+      player.pause();
+      advance(player).untilPendingCommandsAreFullyHandled();
+      assertThat(player.getCurrentMediaItemIndex()).isEqualTo(1);
+      assertThat(player.getPlayWhenReady()).isFalse();
+      assertThat(player.getPlayerError()).isNull();
+      player.play();
+      advance(player).untilPosition(1,3000);
+      assertThat(player.getPlayerError()).isNull();
+    } finally { player.release(); }
+  }
+
   private static FakeMediaSource source() {
     return source(TRACK_DURATION_US, ExoPlayerTestRunner.AUDIO_FORMAT);
+  }
+
+  @Test
+  public void smoothSkip_coldSource_keepsOutgoingUntilTargetIsPrepared() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+    FakeMediaSource target = source(TRACK_DURATION_US,pcm);
+    target.setAllowPreparation(false);
+    try {
+      player.setSmoothSkipEnabled(true);
+      player.setCrossfadeConfiguration(ExoPlayer.CrossfadeConfiguration.DEFAULT);
+      player.setMediaSources(ImmutableList.of(source(TRACK_DURATION_US,pcm), source(TRACK_DURATION_US,pcm),target));
+      player.prepare();
+      advance(player).untilPosition(0,5000);
+      player.seekTo(2,0);
+      advance(player).untilPendingCommandsAreFullyHandled();
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(0);
+      target.setAllowPreparation(true);
+      advance(player).untilPosition(2,500);
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(second.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(2);
+      advance(player).untilPosition(2,3000);
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_DISABLED);
+      assertThat(player.getPlayerError()).isNull();
+    } finally { player.release(); }
   }
 
   private static FakeMediaSource source(long durationUs, Format format, Format... formats) {

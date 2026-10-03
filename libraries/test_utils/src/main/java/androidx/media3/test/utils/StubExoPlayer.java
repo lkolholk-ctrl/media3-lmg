@@ -55,6 +55,11 @@ import java.util.List;
 public class StubExoPlayer extends StubPlayer implements ExoPlayer {
 
   @Override
+  public void setSmoothSkipEnabled(boolean enabled) {
+    throw new UnsupportedOperationException();
+  }
+
+  @Override
   public Looper getPlaybackLooper() {
     throw new UnsupportedOperationException();
   }

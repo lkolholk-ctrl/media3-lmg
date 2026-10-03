@@ -1056,6 +1056,12 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
   }
 
   @Override
+  public long getLmgProcessedPositionUs() {
+    return audioSink instanceof LmgAutoMixSink
+        ? ((LmgAutoMixSink) audioSink).getLmgProcessedPositionUs() : C.TIME_UNSET;
+  }
+
+  @Override
   public void setLmgAutoMix(@Nullable androidx.media3.exoplayer.LmgAutoMixPlan plan, boolean incoming) {
     if (audioSink instanceof LmgAutoMixSink) ((LmgAutoMixSink) audioSink).setLmgAutoMix(plan, incoming);
   }

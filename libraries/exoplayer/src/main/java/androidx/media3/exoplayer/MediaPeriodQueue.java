@@ -1422,7 +1422,7 @@ import java.util.Objects;
         && (adGroupCount > 1 || period.getAdGroupTimeUs(firstAdGroupIndex) != C.TIME_END_OF_SOURCE);
   }
 
-  private MediaPeriodInfo getMediaPeriodInfo(
+  MediaPeriodInfo getMediaPeriodInfo(
       Timeline timeline,
       MediaPeriodId id,
       long requestedContentPositionUs,
