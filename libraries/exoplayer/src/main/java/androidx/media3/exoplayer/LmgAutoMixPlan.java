@@ -10,7 +10,7 @@ public final class LmgAutoMixPlan {
   private final double[] values;
 
   public LmgAutoMixPlan(Object outgoingWindowUid, Object incomingWindowUid, double[] values) {
-    if (values.length < 10 || values.length > 400013) throw new IllegalArgumentException("AutoMix plan size");
+    if (values.length < 10 || values.length > 410000) throw new IllegalArgumentException("AutoMix plan size");
     for (double v : values) if (!Double.isFinite(v)) throw new IllegalArgumentException("AutoMix plan value");
     this.outgoingWindowUid = outgoingWindowUid;
     this.incomingWindowUid = incomingWindowUid;
@@ -19,12 +19,35 @@ public final class LmgAutoMixPlan {
     entryUs = (long) (values[2] * 1000);
     durationUs = (long) ((values[4] + values[7]) * 1000);
     pivotUs = (long) (values[6] * 1000);
-    if (startUs < 0 || entryUs < 0 || durationUs <= 0 || values[1] < .92 || values[1] > 1.08)
+    if (startUs < 0 || entryUs < 0 || durationUs <= 0 || values[1] < .92 || values[1] > 1.08
+        || values[0] < 0 || values[0] > 7 || values[0] != Math.floor(values[0]))
       throw new IllegalArgumentException("AutoMix plan geometry");
-    if (values.length != 10 && (values.length < 13 || values[11] < 9 || values[12] < 9
-        || values[11] > 200000 || values[12] > 200000 || values[11] != Math.floor(values[11])
-        || values[12] != Math.floor(values[12]) || values.length != 13 + values[11] + values[12]))
-      throw new IllegalArgumentException("AutoMix plan grids");
+    if (values.length != 10) {
+      if (values.length < 13) throw new IllegalArgumentException("AutoMix plan grids");
+      int out = count(values, 11, 200000), in = count(values, 12, 200000);
+      int cursor = 13 + out + in;
+      if (cursor > values.length || (out == 0) != (in == 0)
+          || (out != 0 && (out < 9 || in < 9))) throw new IllegalArgumentException("AutoMix plan grids");
+      if (cursor < values.length) {
+        if (values[cursor++] != 1) throw new IllegalArgumentException("AutoMix FX version");
+        for (int stream = 0; stream < 2; stream++) {
+          cursor += 7;
+          for (int lane = 0; lane < 6; lane++) {
+            int points = count(values, cursor + 1, 256);
+            if (points == 0) throw new IllegalArgumentException("Empty AutoMix lane");
+            cursor += 2 + points * 2;
+          }
+          cursor += 1 + count(values, cursor, 64) * 2;
+        }
+        if (cursor != values.length) throw new IllegalArgumentException("AutoMix FX size");
+      } else if (values[0] >= 3 && values[0] <= 6) throw new IllegalArgumentException("Missing AutoMix FX");
+    } else if (values[0] >= 3 && values[0] <= 6) throw new IllegalArgumentException("Missing AutoMix FX");
+  }
+
+  private static int count(double[] values, int index, int limit) {
+    if (index >= values.length || values[index] < 0 || values[index] > limit
+        || values[index] != Math.floor(values[index])) throw new IllegalArgumentException("AutoMix FX count");
+    return (int) values[index];
   }
 
   public double[] copyValues() { return values.clone(); }
