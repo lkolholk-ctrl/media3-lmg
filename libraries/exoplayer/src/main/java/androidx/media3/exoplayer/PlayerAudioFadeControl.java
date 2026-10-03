@@ -480,6 +480,13 @@ import java.util.HashMap;
       @Nullable MediaPeriodHolder fadeOutPeriodHolder,
       @Nullable MediaPeriodHolder fadeInPeriodHolder)
       throws ExoPlaybackException {
+    prepareForCrossFade(fadeOutPeriodHolder, fadeInPeriodHolder, false);
+  }
+
+  void prepareForCrossFade(
+      @Nullable MediaPeriodHolder fadeOutPeriodHolder,
+      @Nullable MediaPeriodHolder fadeInPeriodHolder, boolean buffersPrepared)
+      throws ExoPlaybackException {
     logDebug("prepareForCrossFade()");
     if (fadeOutPeriodHolder == null || fadeInPeriodHolder == null) {
       return;
@@ -488,7 +495,7 @@ import java.util.HashMap;
       setVolume(fadeOutPeriodHolder.getRendererIdx(), MAX_VOLUME);
     }
     setVolume(fadeInPeriodHolder.getRendererIdx(), autoMixPlan == null ? MIN_VOLUME : MAX_VOLUME);
-    if (autoMixPlan != null) {
+    if (autoMixPlan != null && !buffersPrepared) {
       nativeProgram(fadeOutPeriodHolder.getRendererIdx(), autoMixPlan, false);
       nativeProgram(fadeInPeriodHolder.getRendererIdx(), autoMixPlan, true);
     }
