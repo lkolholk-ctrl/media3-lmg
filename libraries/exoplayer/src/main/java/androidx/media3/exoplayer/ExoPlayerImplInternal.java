@@ -3239,18 +3239,104 @@ import java.util.Objects;
    */
   private ExoPlayer.CrossfadeConfiguration crossfadeConfiguration =
       ExoPlayer.CrossfadeConfiguration.DEFAULT;
+  @Nullable private LmgAutoMixPlan preparedAutoMixPlan;
+  @Nullable private MediaPeriodHolder preparedAutoMixIncoming;
+  @Nullable private LmgAutoMixPlan rejectedAutoMixPlan;
+  private long autoMixOriginalEntryUs;
+  private long autoMixOriginalOffsetUs;
+
+  @Nullable private LmgAutoMixPlan autoMixFor(MediaPeriodHolder outgoing, @Nullable MediaPeriodHolder incoming) {
+    LmgAutoMixPlan plan = crossfadeConfiguration.autoMixPlan;
+    if (plan == null || plan.equals(rejectedAutoMixPlan) || incoming == null
+        || outgoing.info.id.isAd() || incoming.info.id.isAd()
+        || areSequentialAlbumTracks(outgoing, incoming)
+        || !isFadeableMediaType(outgoing) || !isFadeableMediaType(incoming)
+        || playbackInfo.playbackParameters.speed != 1f
+        || playbackInfo.playbackParameters.pitch != 1f
+        || !plan.matches(playbackInfo.timeline, outgoing.uid, incoming.uid)) return null;
+    for (int index : new int[] {primaryAudioRendererIndex, secondaryAudioRendererIndex}) {
+      if (index < 0 || !(crossfadeRenderers[index] instanceof androidx.media3.exoplayer.audio.LmgAutoMixSink)
+          || !((androidx.media3.exoplayer.audio.LmgAutoMixSink) crossfadeRenderers[index]).supportsLmgAutoMix()) return null;
+    }
+    return plan;
+  }
+
+  private boolean autoMixPcmSupported(MediaPeriodHolder holder) {
+    if (!holder.prepared) return false;
+    int selected = holder.getSelectedAudioRendererIndex();
+    if (selected < 0) return false;
+    ExoTrackSelection selection = holder.getTrackSelectorResult().selections[selected];
+    if (selection == null) return false;
+    Format format = selection.getSelectedFormat();
+    return (format.sampleRate == 44100 || format.sampleRate == 48000)
+        && format.channelCount >= 1 && format.channelCount <= 2;
+  }
+
+  private void clearPreparedAutoMix(boolean rewind) throws ExoPlaybackException {
+    MediaPeriodHolder playing = queue.getPlayingPeriod();
+    MediaPeriodHolder incoming = preparedAutoMixIncoming;
+    if (rewind && incoming != null && playing != null && playing.getNext() == incoming
+        && queue.getEarliestReadingPeriod() == playing && incoming.prepared) {
+      long entry = incoming.mediaPeriod.seekToUs(autoMixOriginalEntryUs);
+      incoming.setRendererOffset(autoMixOriginalOffsetUs + autoMixOriginalEntryUs - entry);
+      incoming.info = incoming.info.copyWithStartPositionUs(entry, incoming.info.liveStreamStartPositionProjectionUs);
+      handleLoadingMediaPeriodChanged(/* loadingTrackSelectionChanged= */ false);
+      maybeContinueLoading();
+    }
+    preparedAutoMixIncoming = null;
+    preparedAutoMixPlan = null;
+  }
+
+  private boolean prepareAutoMixIncoming(MediaPeriodHolder outgoing, MediaPeriodHolder incoming,
+      LmgAutoMixPlan plan) throws ExoPlaybackException {
+    if (preparedAutoMixIncoming == incoming && plan.equals(preparedAutoMixPlan)) return true;
+    if (!incoming.prepared || queue.getEarliestReadingPeriod() != outgoing
+        || playbackInfo.positionUs >= plan.startUs || incoming.info.durationUs <= plan.entryUs + 1_000_000L) return false;
+    if (!autoMixPcmSupported(outgoing) || !autoMixPcmSupported(incoming)) return false;
+    clearPreparedAutoMix(true);
+    queue.removeAfter(incoming);
+    autoMixOriginalEntryUs = incoming.info.startPositionUs;
+    autoMixOriginalOffsetUs = incoming.getRendererOffset();
+    preparedAutoMixPlan = plan;
+    preparedAutoMixIncoming = incoming;
+    long entry = incoming.mediaPeriod.seekToUs(plan.entryUs);
+    if (Math.abs(entry - plan.entryUs) > 50_000L) {
+      rejectedAutoMixPlan = plan;
+      clearPreparedAutoMix(true);
+      return false;
+    }
+    incoming.setRendererOffset(incoming.getRendererOffset() + incoming.info.startPositionUs - entry);
+    incoming.info = incoming.info.copyWithStartPositionUs(entry, incoming.info.liveStreamStartPositionProjectionUs);
+    handleLoadingMediaPeriodChanged(/* loadingTrackSelectionChanged= */ false);
+    maybeContinueLoading();
+    return true;
+  }
 
   private void setCrossfadeConfigurationInternal(
       ExoPlayer.CrossfadeConfiguration crossfadeConfiguration) throws ExoPlaybackException {
     if (!crossfadeConfiguration.isEnabled()) cancelLegacyCrossfade("CONFIG_DISABLED");
+    if (!audioFadeControl.isCrossFadeInProgress()
+        && !Objects.equals(preparedAutoMixPlan, crossfadeConfiguration.autoMixPlan)) clearPreparedAutoMix(true);
     this.crossfadeConfiguration = crossfadeConfiguration;
-    audioFadeControl.setCrossFadeDurationUs(crossfadeConfiguration.durationUs);
+    if (!audioFadeControl.isCrossFadeInProgress())
+      audioFadeControl.setCrossFadeDurationUs(crossfadeConfiguration.durationUs);
     queue.setCrossfadeEntryOffsetUs(crossfadeConfiguration.entryOffsetUs);
   }
 
   /** Cancels a legacy two-output fade, preserving the actual current playing period. */
   private void cancelLegacyCrossfade(String reason) throws ExoPlaybackException {
-    if (lmgLiveLease != null || !audioFadeControl.isCrossFadeInProgress()) return;
+    if (lmgLiveLease != null) return;
+    rejectedAutoMixPlan = crossfadeConfiguration.autoMixPlan;
+    if (!audioFadeControl.isCrossFadeInProgress()) {
+      clearPreparedAutoMix(true);
+      for (int i : new int[] {primaryAudioRendererIndex, secondaryAudioRendererIndex}) {
+        if (i >= 0 && crossfadeRenderers[i] instanceof androidx.media3.exoplayer.audio.LmgAutoMixSink) {
+          crossfadeRenderers[i].handleMessage(androidx.media3.exoplayer.audio.LmgAutoMixSink.MESSAGE_TYPE,
+              new androidx.media3.exoplayer.audio.LmgAutoMixSink.Update(null, false));
+        }
+      }
+      return;
+    }
     @Nullable MediaPeriodHolder playing = queue.getPlayingPeriod();
     int survivor = playing == null ? C.INDEX_UNSET : playing.getRendererIdx();
     int outgoing = audioFadeControl.getFadeOutRendererIndex();
@@ -3259,6 +3345,7 @@ import java.util.Objects;
     for (int i : new int[] {outgoing, incoming}) {
       if (i >= 0 && i < renderers.length && i != survivor) disableRenderer(i);
     }
+    clearPreparedAutoMix(true);
     if (playing != null) {
       @Nullable MediaPeriodHolder previous = playing.getPrevious();
       if (previous != null) {
@@ -3440,16 +3527,35 @@ import java.util.Objects;
         audioFadeControl.setCrossFadeDurationUs(crossfadeConfiguration.durationUs);
       }
       applyRecipeCurveIfAny();
+      @Nullable LmgAutoMixPlan autoMix = autoMixFor(playing, next);
+      if (!Objects.equals(autoMix, preparedAutoMixPlan)) clearPreparedAutoMix(true);
+      boolean autoMixPrepared = autoMix != null && next != null
+          && prepareAutoMixIncoming(playing, next, autoMix);
+      if (autoMix != null && (autoMix.equals(rejectedAutoMixPlan)
+          || playbackInfo.positionUs > autoMix.startUs + 100_000L)) {
+        rejectedAutoMixPlan = autoMix;
+        clearPreparedAutoMix(true);
+        Log.i(TAG, "AutoMix fallback: entry not ready before cue");
+        autoMix = null;
+      }
       long durationUs = playing.info.durationUs;
       long fadeUs = audioFadeControl.getCrossFadeDurationUs();
       boolean nearEnd =
-          durationUs != C.TIME_UNSET && (durationUs - playbackInfo.positionUs) <= fadeUs;
+          fadeUs > 0 && durationUs != C.TIME_UNSET && (durationUs - playbackInfo.positionUs) <= fadeUs;
+      if (autoMix != null) {
+        long buffered = next.mediaPeriod.getBufferedPositionUs();
+        nearEnd = autoMixPrepared && playbackInfo.positionUs >= autoMix.startUs
+            && playbackInfo.positionUs - autoMix.startUs <= 100_000L
+            && (buffered == C.TIME_END_OF_SOURCE || buffered >= autoMix.entryUs + 1_000_000L);
+      }
       if (nearEnd && next != null && areSequentialAlbumTracks(playing, next)) {
         logXfade("xfade SKIP: соседние треки альбома — переход встык");
       }
       if (nearEnd && next != null && (!isFadeableMediaType(playing) || !isFadeableMediaType(next))) {
         logXfade("xfade SKIP: не музыка (подкаст/аудиокнига) — свод не делаем");
       }
+      audioFadeControl.setAutoMixPlan(nearEnd ? autoMix : null);
+      if (nearEnd && autoMix != null) audioFadeControl.setCrossFadeDurationUs(autoMix.durationUs);
       if (nearEnd
           && playing != rejectedFadeOutPeriod
           && next != null
@@ -3471,11 +3577,13 @@ import java.util.Objects;
         if (updateFadeInPeriodRenderers(next)) {
           shouldStartCrossFade = true;
           fadeStartedAtMs = clock.elapsedRealtime(); // watchdog
+          audioFadeControl.setAutoMixPlan(autoMix);
           audioFadeControl.prepareForCrossFade(playing, next);
         } else {
           logXfade("xfade ARM ROLLBACK: fadeIn renderer not enabled → gapless");
           rejectedFadeOutPeriod = playing;
           audioFadeControl.reset();
+          clearPreparedAutoMix(true);
           audioFadeControl.restoreFullGain("ARM_ROLLBACK");
         }
       }
@@ -3625,6 +3733,7 @@ import java.util.Objects;
     }
     playing.setPrevious(null);
     previous.release();
+    clearPreparedAutoMix(false);
     audioFadeControl.reset();
     audioFadeControl.restoreFullGain("DONE"); // §6: выживший рендерер всегда на 1.0
     fadeStartedAtMs = C.TIME_UNSET;

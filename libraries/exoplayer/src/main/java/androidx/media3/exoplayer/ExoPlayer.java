@@ -247,16 +247,30 @@ public interface ExoPlayer extends Player {
 
     /** Смещение, с которого начинать следующий трек (мкс); 0 — с начала. */
     public final long entryOffsetUs;
+    @Nullable public final LmgAutoMixPlan autoMixPlan;
+    public final boolean autoMixEnabled;
 
     public CrossfadeConfiguration(long durationUs, int curveType, long entryOffsetUs) {
+      this(durationUs, curveType, entryOffsetUs, null);
+    }
+
+    public CrossfadeConfiguration(long durationUs, int curveType, long entryOffsetUs,
+        @Nullable LmgAutoMixPlan autoMixPlan) {
+      this(durationUs, curveType, entryOffsetUs, autoMixPlan, autoMixPlan != null);
+    }
+
+    public CrossfadeConfiguration(long durationUs, int curveType, long entryOffsetUs,
+        @Nullable LmgAutoMixPlan autoMixPlan, boolean autoMixEnabled) {
       this.durationUs = max(0L, durationUs);
       this.curveType = curveType;
       this.entryOffsetUs = max(0L, entryOffsetUs);
+      this.autoMixPlan = autoMixPlan;
+      this.autoMixEnabled = autoMixEnabled;
     }
 
     /** Свод включён, если задана ненулевая длительность. */
     public boolean isEnabled() {
-      return durationUs > 0L;
+      return durationUs > 0L || autoMixEnabled;
     }
 
     @Override
@@ -270,7 +284,9 @@ public interface ExoPlayer extends Player {
       CrossfadeConfiguration other = (CrossfadeConfiguration) o;
       return durationUs == other.durationUs
           && curveType == other.curveType
-          && entryOffsetUs == other.entryOffsetUs;
+          && entryOffsetUs == other.entryOffsetUs
+          && autoMixEnabled == other.autoMixEnabled
+          && java.util.Objects.equals(autoMixPlan, other.autoMixPlan);
     }
 
     @Override
@@ -278,6 +294,8 @@ public interface ExoPlayer extends Player {
       int result = (int) (durationUs ^ (durationUs >>> 32));
       result = 31 * result + curveType;
       result = 31 * result + (int) (entryOffsetUs ^ (entryOffsetUs >>> 32));
+      result = 31 * result + java.util.Objects.hashCode(autoMixPlan);
+      result = 31 * result + (autoMixEnabled ? 1 : 0);
       return result;
     }
   }

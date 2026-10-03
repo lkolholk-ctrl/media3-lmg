@@ -7,6 +7,8 @@ import static com.google.common.truth.Truth.assertThat;
 import androidx.media3.common.C;
 import androidx.media3.common.Format;
 import androidx.media3.common.Player;
+import androidx.media3.common.Timeline;
+import androidx.media3.exoplayer.audio.LmgAutoMixSink;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.util.Clock;
 import androidx.media3.exoplayer.source.MediaSource.MediaPeriodId;
@@ -45,6 +47,65 @@ public final class ExoPlayerCrossfadeTest {
   public void disableDebugLogs() {
     CrossfadeConfig.setDebugLogging(false);
     ShadowLog.stream = null;
+  }
+
+  @Test
+  public void nativePlans_fourConsecutiveTransitions_keepCurrentOverlapAndFinish() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    player.addListener(new Player.Listener() {
+      @Override public void onMediaItemTransition(androidx.media3.common.MediaItem item, int reason) {
+        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) publishNativePair(player);
+      }
+    });
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+      player.setMediaSources(ImmutableList.of(source(TRACK_DURATION_US,pcm),source(TRACK_DURATION_US,pcm),
+          source(TRACK_DURATION_US,pcm),source(TRACK_DURATION_US,pcm),source(TRACK_DURATION_US,pcm)));
+      player.prepare();
+      advance(player).untilState(Player.STATE_READY);
+      publishNativePair(player);
+      player.play();
+      advance(player).withTimeoutMs(60_000).untilState(Player.STATE_ENDED);
+      assertThat(player.getPlayerError()).isNull();
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(8);
+      assertThat(first.enabledCount).isAtLeast(3);
+      assertThat(second.enabledCount).isAtLeast(2);
+      assertThat(first.sawPartialGain).isFalse();
+      assertThat(second.sawPartialGain).isFalse();
+    } finally { player.release(); }
+  }
+
+  @Test
+  public void nativePlan_cancelPreparedEntry_successorStartsAtZero() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+      player.setMediaSources(ImmutableList.of(source(TRACK_DURATION_US,pcm),source(TRACK_DURATION_US,pcm)));
+      player.prepare();
+      advance(player).untilState(Player.STATE_READY);
+      publishNativePair(player);
+      advance(player).untilPosition(0,5000);
+      player.setCrossfadeConfiguration(ExoPlayer.CrossfadeConfiguration.DEFAULT);
+      advance(player).untilPositionDiscontinuityWithReason(Player.DISCONTINUITY_REASON_AUTO_TRANSITION);
+      assertThat(player.getCurrentPosition()).isLessThan(250L);
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(0);
+      advance(player).untilState(Player.STATE_ENDED);
+      assertThat(player.getPlayerError()).isNull();
+    } finally { player.release(); }
+  }
+
+  private static void publishNativePair(ExoPlayer player) {
+    Timeline timeline = player.getCurrentTimeline();
+    int i = player.getCurrentMediaItemIndex();
+    LmgAutoMixPlan plan = i+1 >= timeline.getWindowCount() ? null : new LmgAutoMixPlan(
+        timeline.getWindow(i,new Timeline.Window()).uid,
+        timeline.getWindow(i+1,new Timeline.Window()).uid,
+        new double[] {0,1,2000,12000,4000,2,14000,0,0,1});
+    player.setCrossfadeConfiguration(new ExoPlayer.CrossfadeConfiguration(0,-1,0,plan,true));
   }
 
   @Test
@@ -245,11 +306,16 @@ public final class ExoPlayerCrossfadeTest {
         .build();
   }
 
-  private static final class VolumeRenderer extends FakeRenderer {
+  private static final class VolumeRenderer extends FakeRenderer implements LmgAutoMixSink {
     private final StandaloneMediaClock audioClock;
     private long streamStartPositionUs;
     public volatile float volume = 1f;
     public volatile boolean sawPartialGain;
+    public volatile int nativeStarts;
+
+    @Override public void setLmgAutoMix(LmgAutoMixPlan plan, boolean incoming) {
+      if (plan != null) nativeStarts++;
+    }
 
     public VolumeRenderer(Clock clock) {
       super(C.TRACK_TYPE_AUDIO);
@@ -293,7 +359,12 @@ public final class ExoPlayerCrossfadeTest {
 
     @Override
     public void handleMessage(int messageType, Object message) throws ExoPlaybackException {
-      if (messageType == androidx.media3.exoplayer.audio.LmgTransitionGainSink.MESSAGE_TYPE) {
+      if (messageType == LmgAutoMixSink.SYNC_MESSAGE_TYPE) {
+        // This clock-only fake deliberately leaves PCM DSP to the JNI scenarios.
+      } else if (messageType == LmgAutoMixSink.MESSAGE_TYPE) {
+        LmgAutoMixSink.Update update = (LmgAutoMixSink.Update) message;
+        setLmgAutoMix(update.plan,update.incoming);
+      } else if (messageType == androidx.media3.exoplayer.audio.LmgTransitionGainSink.MESSAGE_TYPE) {
         androidx.media3.exoplayer.audio.LmgTransitionGainSink.Update gain =
             (androidx.media3.exoplayer.audio.LmgTransitionGainSink.Update) message;
         volume = gain.combined();

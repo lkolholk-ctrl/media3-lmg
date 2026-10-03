@@ -70,6 +70,17 @@ import java.util.HashMap;
   // media3-адаптация: Apple берёт repeatMode из обёртки MediaPlayer.getRepeatMode();
   // у нас его прокидывает ExoPlayerImplInternal через setRepeatMode(int).
   private int repeatMode = Player.REPEAT_MODE_OFF;
+  @Nullable private LmgAutoMixPlan autoMixPlan;
+  private long lastBeatSyncMs;
+
+  void setAutoMixPlan(@Nullable LmgAutoMixPlan plan) { autoMixPlan = plan; }
+
+  private void nativeProgram(int renderer, @Nullable LmgAutoMixPlan plan, boolean incoming)
+      throws ExoPlaybackException {
+    renderers[renderer].handleMessage(
+        androidx.media3.exoplayer.audio.LmgAutoMixSink.MESSAGE_TYPE,
+        new androidx.media3.exoplayer.audio.LmgAutoMixSink.Update(plan, incoming));
+  }
 
   public PlayerAudioFadeControl(Renderer[] renderers) {
     this(renderers, Clock.DEFAULT);
@@ -424,6 +435,7 @@ import java.util.HashMap;
     if (periodHolder == null || !periodHolder.prepared || transition == null) {
       return false;
     }
+    if (autoMixPlan != null) return periodHolder.info.durationUs > 0;
     // Как в оригинале: трек должен быть вдвое длиннее свода. Неизвестная
     // длительность (TIME_UNSET) больше не проходит: на ней арифметика затухания
     // разваливается (числитель уходит в мусор и трек мгновенно немеет).
@@ -475,11 +487,16 @@ import java.util.HashMap;
     if (!getTransitionDataAvailable()) {
       setVolume(fadeOutPeriodHolder.getRendererIdx(), MAX_VOLUME);
     }
-    setVolume(fadeInPeriodHolder.getRendererIdx(), MIN_VOLUME);
+    setVolume(fadeInPeriodHolder.getRendererIdx(), autoMixPlan == null ? MIN_VOLUME : MAX_VOLUME);
+    if (autoMixPlan != null) {
+      nativeProgram(fadeOutPeriodHolder.getRendererIdx(), autoMixPlan, false);
+      nativeProgram(fadeInPeriodHolder.getRendererIdx(), autoMixPlan, true);
+    }
     this.fadeOutPeriodHolder = fadeOutPeriodHolder;
     this.fadeInPeriodHolder = fadeInPeriodHolder;
     this.fadeOutLevel = MAX_VOLUME;
     this.fadeInLevel = MIN_VOLUME;
+    this.lastBeatSyncMs = 0;
     this.paused = false;
     // media3-адаптация: хост стартует фейд через prepareForCrossFade (а не setCrossFadeInProgress),
     // поэтому здесь взводим lastMsgTs = now — иначе троттлинг doCrossFade (now - lastMsgTs<step)
@@ -566,7 +583,7 @@ import java.util.HashMap;
       return;
     }
     long now = clock.elapsedRealtime();
-    if (now - this.lastMsgTs < this.msBetweenMessages) {
+    if (autoMixPlan == null && now - this.lastMsgTs < this.msBetweenMessages) {
       return;
     }
     int rendererIdx2 = fadeOutPeriodHolder.getRendererIdx();
@@ -581,6 +598,26 @@ import java.util.HashMap;
     }
     long fadeOutPositionUs = mediaClock.getPositionUs();
     this.lastMsgTs = now;
+    if (autoMixPlan != null && !paused) {
+      long sourceUs = fadeOutPeriodHolder.toPeriodTime(fadeOutPositionUs);
+      if (now - lastBeatSyncMs >= 100) {
+        int incomingIndex = fadeInPeriodHolder.getRendererIdx();
+        MediaClock incomingClock = renderers[incomingIndex].getMediaClock();
+        if (incomingClock != null) {
+          long incomingUs = fadeInPeriodHolder.toPeriodTime(incomingClock.getPositionUs());
+          renderers[incomingIndex].handleMessage(
+              androidx.media3.exoplayer.audio.LmgAutoMixSink.SYNC_MESSAGE_TYPE,
+              new androidx.media3.exoplayer.audio.LmgAutoMixSink.Sync(sourceUs, incomingUs, now));
+        }
+        lastBeatSyncMs = now;
+      }
+      fadePhase = sourceUs >= autoMixPlan.pivotUs ? FadePhase.FADE_IN : FadePhase.FADE_OUT;
+      if (sourceUs >= autoMixPlan.startUs + autoMixPlan.durationUs
+          || renderers[fadeOutPeriodHolder.getRendererIdx()].isEnded()) {
+        fadePhase = FadePhase.COMPLETED;
+      }
+      return; // Volume, filters, echo and tempo are evaluated in native PCM.
+    }
     if (this.fadePhase != FadePhase.IDLE && !this.paused) {
       this.fadeInLevel = doFadeIn(fadeInPeriodHolder, fadeOutPositionUs);
       this.fadeOutLevel = doFadeOut(fadeOutPeriodHolder, fadeOutPositionUs);
@@ -702,6 +739,13 @@ import java.util.HashMap;
   @Override
   public synchronized void reset() throws ExoPlaybackException {
     logDebug("reset()");
+    if (autoMixPlan != null) {
+      if (fadeOutPeriodHolder != null) nativeProgram(fadeOutPeriodHolder.getRendererIdx(), null, false);
+      // Incoming trim and tempo recovery continue after a completed overlap.
+      if (fadePhase != FadePhase.COMPLETED && fadeInPeriodHolder != null)
+        nativeProgram(fadeInPeriodHolder.getRendererIdx(), null, true);
+      autoMixPlan = null;
+    }
     try {
       if (this.fadeInPeriodHolder != null) {
         setVolume(this.fadeInPeriodHolder.getRendererIdx(), MAX_VOLUME);

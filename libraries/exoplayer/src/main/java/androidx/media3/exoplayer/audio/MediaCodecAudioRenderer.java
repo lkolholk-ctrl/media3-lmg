@@ -118,7 +118,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * </ul>
  */
 @UnstableApi
-public class MediaCodecAudioRenderer extends MediaCodecRenderer implements MediaClock, androidx.media3.exoplayer.LmgLivePlaybackRenderer {
+public class MediaCodecAudioRenderer extends MediaCodecRenderer implements MediaClock, androidx.media3.exoplayer.LmgLivePlaybackRenderer, LmgAutoMixSink {
 
   private static final String TAG = "MediaCodecAudioRenderer";
 
@@ -1051,9 +1051,33 @@ public class MediaCodecAudioRenderer extends MediaCodecRenderer implements Media
   }
 
   @Override
+  public boolean supportsLmgAutoMix() {
+    return audioSink instanceof LmgAutoMixSink && ((LmgAutoMixSink) audioSink).supportsLmgAutoMix();
+  }
+
+  @Override
+  public void setLmgAutoMix(@Nullable androidx.media3.exoplayer.LmgAutoMixPlan plan, boolean incoming) {
+    if (audioSink instanceof LmgAutoMixSink) ((LmgAutoMixSink) audioSink).setLmgAutoMix(plan, incoming);
+  }
+  @Override
+  public void syncLmgAutoMix(long outgoingUs, long incomingUs, long nowMs) {
+    if (audioSink instanceof LmgAutoMixSink) ((LmgAutoMixSink) audioSink).syncLmgAutoMix(outgoingUs, incomingUs, nowMs);
+  }
+
+  @Override
   public void handleMessage(@MessageType int messageType, @Nullable Object message)
       throws ExoPlaybackException {
     switch (messageType) {
+      case LmgAutoMixSink.SYNC_MESSAGE_TYPE:
+        LmgAutoMixSink.Sync sync = (LmgAutoMixSink.Sync) checkNotNull(message);
+        syncLmgAutoMix(sync.outgoingUs, sync.incomingUs, sync.nowMs);
+        break;
+      case LmgAutoMixSink.MESSAGE_TYPE:
+        if (audioSink instanceof LmgAutoMixSink) {
+          LmgAutoMixSink.Update update = (LmgAutoMixSink.Update) checkNotNull(message);
+          setLmgAutoMix(update.plan, update.incoming);
+        }
+        break;
       case LmgTransitionGainSink.MESSAGE_TYPE:
         LmgTransitionGainSink.dispatch(
             audioSink, (LmgTransitionGainSink.Update) checkNotNull(message), audioSink::setVolume);
