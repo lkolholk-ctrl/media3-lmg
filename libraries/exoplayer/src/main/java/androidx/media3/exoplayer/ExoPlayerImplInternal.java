@@ -3717,7 +3717,7 @@ import java.util.Objects;
             new androidx.media3.exoplayer.audio.LmgAutoMixSink.Update(autoMix, true));
       }
       if (autoMix != null && (autoMix.equals(rejectedAutoMixPlan)
-          || playbackInfo.positionUs > autoMix.startUs + 500_000L)) {
+          || (!autoMixPrepared && playbackInfo.positionUs > autoMix.startUs + 500_000L))) {
         rejectedAutoMixPlan = autoMix;
         clearPreparedAutoMix(true);
         Log.i(TAG, "AutoMix fallback: entry not ready before cue");

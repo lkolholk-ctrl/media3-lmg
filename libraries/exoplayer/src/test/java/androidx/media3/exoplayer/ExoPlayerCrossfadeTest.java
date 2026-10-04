@@ -153,6 +153,66 @@ public final class ExoPlayerCrossfadeTest {
   }
 
   @Test
+  public void nativePlan_preparedCue_survivesDelayedPlaybackTick() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+      player.setMediaSources(ImmutableList.of(source(40_000_000,pcm),source(40_000_000,pcm)));
+      player.prepare();
+      advance(player).untilState(Player.STATE_READY);
+      Timeline timeline = player.getCurrentTimeline();
+      LmgAutoMixPlan plan = new LmgAutoMixPlan(timeline.getWindow(0,new Timeline.Window()).uid,
+          timeline.getWindow(1,new Timeline.Window()).uid,
+          new double[] {0,1,2000,22000,15000,7.5,29500,0,0,1});
+      player.setCrossfadeConfiguration(new ExoPlayer.CrossfadeConfiguration(0,-1,0,plan,true));
+      advance(player).untilPosition(0,21950);
+      assertThat(second.getState()).isEqualTo(Renderer.STATE_ENABLED);
+      clock.advanceTime(1200);
+      advance(player).untilPosition(0,23500);
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(second.getState()).isEqualTo(Renderer.STATE_STARTED);
+      advance(player).untilState(Player.STATE_ENDED);
+      assertThat(player.getPlayerError()).isNull();
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(2);
+    } finally { player.release(); }
+  }
+
+  @Test
+  public void nativePlan_nextPairGapless_keepsCurrentOverlapUntilComplete() throws Exception {
+    VolumeRenderer first = new VolumeRenderer(clock);
+    VolumeRenderer second = new VolumeRenderer(clock);
+    ExoPlayer player = createPlayer(first, second);
+    player.addListener(new Player.Listener() {
+      @Override public void onMediaItemTransition(androidx.media3.common.MediaItem item, int reason) {
+        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+          player.setCrossfadeConfiguration(new ExoPlayer.CrossfadeConfiguration(0,-1,0,null,true));
+        }
+      }
+    });
+    try {
+      Format pcm = ExoPlayerTestRunner.AUDIO_FORMAT.buildUpon().setSampleRate(44100).setChannelCount(2).build();
+      player.setMediaSources(ImmutableList.of(source(40_000_000,pcm),source(40_000_000,pcm),source(40_000_000,pcm)));
+      player.prepare();
+      advance(player).untilState(Player.STATE_READY);
+      Timeline timeline = player.getCurrentTimeline();
+      LmgAutoMixPlan plan = new LmgAutoMixPlan(timeline.getWindow(0,new Timeline.Window()).uid,
+          timeline.getWindow(1,new Timeline.Window()).uid,
+          new double[] {0,1,2000,22000,15000,7.5,29500,0,0,1});
+      player.setCrossfadeConfiguration(new ExoPlayer.CrossfadeConfiguration(0,-1,0,plan,true));
+      advance(player).untilPosition(1,14500);
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_STARTED);
+      assertThat(second.getState()).isEqualTo(Renderer.STATE_STARTED);
+      advance(player).untilPosition(1,18000);
+      assertThat(first.getState()).isEqualTo(Renderer.STATE_DISABLED);
+      advance(player).untilState(Player.STATE_ENDED);
+      assertThat(player.getPlayerError()).isNull();
+      assertThat(first.nativeStarts + second.nativeStarts).isEqualTo(2);
+    } finally { player.release(); }
+  }
+
+  @Test
   public void nativePlan_seekBackBeforeCue_rearmsAndClearsPrebuffer() throws Exception {
     VolumeRenderer first = new VolumeRenderer(clock);
     VolumeRenderer second = new VolumeRenderer(clock);
