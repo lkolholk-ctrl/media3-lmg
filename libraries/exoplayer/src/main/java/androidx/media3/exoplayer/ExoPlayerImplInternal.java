@@ -3277,6 +3277,10 @@ import java.util.Objects;
   @Nullable private LmgAutoMixPlan preparedAutoMixPlan;
   @Nullable private MediaPeriodHolder preparedAutoMixIncoming;
   @Nullable private MediaPeriodHolder prebufferedAutoMixIncoming;
+  // Incoming deck is enabled this early: its DRM keys are requested only when it reads the format.
+  private static final long AUTOMIX_PREBUFFER_US = 6_000_000L;
+  // Outgoing program is armed only after the incoming deck has decoded PCM.
+  private boolean autoMixOutgoingArmed;
   @Nullable private LmgAutoMixPlan rejectedAutoMixPlan;
   private long autoMixOriginalEntryUs;
   private long autoMixOriginalOffsetUs;
@@ -3437,6 +3441,7 @@ import java.util.Objects;
     if (prebufferedAutoMixIncoming != null) {
       disableRenderer(prebufferedAutoMixIncoming.getRendererIdx());
       prebufferedAutoMixIncoming = null;
+      autoMixOutgoingArmed = false;
       for (int i : new int[] {primaryAudioRendererIndex, secondaryAudioRendererIndex}) {
         crossfadeRenderers[i].handleMessage(androidx.media3.exoplayer.audio.LmgAutoMixSink.MESSAGE_TYPE,
             new androidx.media3.exoplayer.audio.LmgAutoMixSink.Update(null, false));
@@ -3706,18 +3711,27 @@ import java.util.Objects;
       boolean autoMixPrepared = autoMix != null && next != null
           && prepareAutoMixIncoming(playing, next, autoMix);
       if (autoMixPrepared && prebufferedAutoMixIncoming == null
-          && playbackInfo.positionUs >= autoMix.startUs - 2_000_000L
+          && playbackInfo.positionUs >= autoMix.startUs - AUTOMIX_PREBUFFER_US
           && updateFadeInPeriodRenderers(next, /* start= */ false)) {
         prebufferedAutoMixIncoming = next;
-        crossfadeRenderers[playing.getRendererIdx()].handleMessage(
-            androidx.media3.exoplayer.audio.LmgAutoMixSink.MESSAGE_TYPE,
-            new androidx.media3.exoplayer.audio.LmgAutoMixSink.Update(autoMix, false));
+        autoMixOutgoingArmed = false;
         crossfadeRenderers[next.getRendererIdx()].handleMessage(
             androidx.media3.exoplayer.audio.LmgAutoMixSink.MESSAGE_TYPE,
             new androidx.media3.exoplayer.audio.LmgAutoMixSink.Update(autoMix, true));
       }
+      // Arm A only when B already holds decoded PCM (keys obtained) and A has not processed the cue.
+      if (autoMixPrepared && !autoMixOutgoingArmed && prebufferedAutoMixIncoming == next
+          && crossfadeRenderers[next.getRendererIdx()].isReady()) {
+        Renderer out = crossfadeRenderers[playing.getRendererIdx()];
+        long processedUs = ((androidx.media3.exoplayer.audio.LmgAutoMixSink) out).getLmgProcessedPositionUs();
+        if (processedUs != C.TIME_UNSET && processedUs < autoMix.startUs) {
+          out.handleMessage(androidx.media3.exoplayer.audio.LmgAutoMixSink.MESSAGE_TYPE,
+              new androidx.media3.exoplayer.audio.LmgAutoMixSink.Update(autoMix, false));
+          autoMixOutgoingArmed = true;
+        }
+      }
       if (autoMix != null && (autoMix.equals(rejectedAutoMixPlan)
-          || (!autoMixPrepared && playbackInfo.positionUs > autoMix.startUs + 500_000L))) {
+          || (!autoMixOutgoingArmed && playbackInfo.positionUs > autoMix.startUs + 500_000L))) {
         rejectedAutoMixPlan = autoMix;
         clearPreparedAutoMix(true);
         Log.i(TAG, "AutoMix fallback: entry not ready before cue");
@@ -3729,7 +3743,7 @@ import java.util.Objects;
           fadeUs > 0 && durationUs != C.TIME_UNSET && (durationUs - playbackInfo.positionUs) <= fadeUs;
       if (autoMix != null) {
         long buffered = next.mediaPeriod.getBufferedPositionUs();
-        nearEnd = autoMixPrepared && playbackInfo.positionUs >= autoMix.startUs
+        nearEnd = autoMixOutgoingArmed && playbackInfo.positionUs >= autoMix.startUs
             && (buffered == C.TIME_END_OF_SOURCE || buffered >= autoMix.entryUs + 1_000_000L);
       }
       if (nearEnd && autoMix == null && next != null && areSequentialAlbumTracks(playing, next)) {
@@ -3764,6 +3778,7 @@ import java.util.Objects;
           audioFadeControl.setAutoMixPlan(autoMix);
           audioFadeControl.prepareForCrossFade(playing, next, prebufferedAutoMixIncoming == next);
           prebufferedAutoMixIncoming = null;
+          autoMixOutgoingArmed = false;
         } else {
           logXfade("xfade ARM ROLLBACK: fadeIn renderer not enabled → gapless");
           rejectedFadeOutPeriod = playing;
