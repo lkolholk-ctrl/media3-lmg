@@ -48,6 +48,8 @@ import java.util.Objects;
  */
 public final class MediaMetadata {
 
+  private static final String OPLUS_LYRIC_INFO = "lyricInfo";
+
   /** A builder for {@link MediaMetadata} instances. */
   public static final class Builder {
 
@@ -1177,7 +1179,7 @@ public final class MediaMetadata {
    * Optional extras {@link Bundle}.
    *
    * <p>Given the complexities of checking the equality of two {@link Bundle} instances, the
-   * contents of these extras are not considered in the {@link #equals(Object)} and {@link
+   * contents of these extras, except for the OPlus lyricInfo string, are not considered in the {@link #equals(Object)} and {@link
    * #hashCode()} implementation.
    */
   @Nullable public final Bundle extras;
@@ -1252,7 +1254,7 @@ public final class MediaMetadata {
     return new Builder(/* mediaMetadata= */ this);
   }
 
-  /** Note: Equality checking does not consider {@link #extras}. */
+  /** Note: Equality checking considers only the OPlus lyricInfo string in {@link #extras}. */
   @SuppressWarnings("deprecation") // Comparing deprecated fields.
   @Override
   public boolean equals(@Nullable Object obj) {
@@ -1298,7 +1300,13 @@ public final class MediaMetadata {
         && TextUtils.equals(station, that.station)
         && Objects.equals(mediaType, that.mediaType)
         && Objects.equals(supportedCommands, that.supportedCommands)
-        && ((extras == null) == (that.extras == null));
+        && ((extras == null) == (that.extras == null))
+        && Objects.equals(getOplusLyricInfo(), that.getOplusLyricInfo());
+  }
+
+  @Nullable
+  private String getOplusLyricInfo() {
+    return extras == null ? null : extras.getString(OPLUS_LYRIC_INFO);
   }
 
   @SuppressWarnings("deprecation") // Hashing deprecated fields.
@@ -1340,6 +1348,7 @@ public final class MediaMetadata {
         station,
         mediaType,
         extras == null,
+        getOplusLyricInfo(),
         supportedCommands);
   }
 

@@ -1781,8 +1781,8 @@ import org.checkerframework.checker.initialization.qual.Initialized;
       @Nullable Bitmap artworkBitmap = null;
       ListenableFuture<Bitmap> bitmapFuture =
           sessionImpl.getBitmapLoader().loadBitmapFromMetadata(newMediaMetadata);
+      pendingBitmapLoadCallback = null;
       if (bitmapFuture != null) {
-        pendingBitmapLoadCallback = null;
         if (bitmapFuture.isDone()) {
           try {
             artworkBitmap = Futures.getDone(bitmapFuture);
